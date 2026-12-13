@@ -207,7 +207,7 @@ def instructor_shift_editor_data(df, term_start, term_end, overrides):
 # -------------------------
 # PROCESS DATA (CLEAN)
 # -------------------------
-@st.cache_data(ttl=300)
+@st.cache_data(ttl=300, show_spinner=False)
 def process_data(full_list, lep_data_uploaded=False):
     full_list = full_list.copy()
     full_list["Class Name"] = full_list["Class/Camp/Appointment"].fillna("").astype(str).str.strip()
@@ -307,14 +307,11 @@ def process_data(full_list, lep_data_uploaded=False):
     }
 
     bookings = full_list[["StudentID", "Level"]].drop_duplicates()
-    rows = []
-
-    for _, row in bookings.iterrows():
-        student = row["StudentID"]
-        level = row["Level"]
-
-        for next_level in passable_levels.get(level, []):
-            rows.append((student, level, next_level))
+    rows = [
+        (student, level, next_level)
+        for student, level in bookings.itertuples(index=False, name=None)
+        for next_level in passable_levels.get(level, [])
+    ]
 
     next_df = pd.DataFrame(
         rows,
@@ -455,33 +452,31 @@ def load_booking_file(uploaded_file, location):
     return _load_booking_bytes(uploaded_file.getvalue(), location)
 
 
-if lep_file is not None:
-    try:
-        dataframes.append(load_booking_file(lep_file, "LEP"))
-    except ValueError as e:
-        st.error(str(e))
+uploaded_files = [
+    (lep_file, "LEP"), (howick_file, "Howick"),
+    (sites_file, "Sites"), (seasonal_file, "Seasonal")
+]
+files_to_load = [(file, location) for file, location in uploaded_files if file is not None]
+load_progress = (
+    st.progress(0, text="Loading uploaded location data…")
+    if files_to_load else None
+)
 
-if howick_file is not None:
+for file_index, (uploaded_file, location) in enumerate(files_to_load, start=1):
     try:
-        dataframes.append(load_booking_file(howick_file, "Howick"))
+        dataframes.append(load_booking_file(uploaded_file, location))
     except ValueError as e:
         st.error(str(e))
-
-if sites_file is not None:
-    try:
-        dataframes.append(load_booking_file(sites_file, "Sites"))
-    except ValueError as e:
-        st.error(str(e))
-
-if seasonal_file is not None:
-    try:
-        dataframes.append(load_booking_file(seasonal_file, "Seasonal"))
-    except ValueError as e:
-        st.error(str(e))
+    load_progress.progress(
+        0.8 * file_index / len(files_to_load),
+        text=f"Read {file_index} of {len(files_to_load)} location file(s)…"
+    )
 
 
 # Stop if no valid data was uploaded.
 if not dataframes:
+    if load_progress is not None:
+        load_progress.empty()
     st.warning("Please upload at least one CSV file to use the app.")
     st.stop()
 
@@ -490,7 +485,10 @@ full_list = pd.concat(dataframes, ignore_index=True)
 instructor_column_available = bool(full_list["Instructor Column Available"].all())
 full_list = full_list.drop(columns=["Instructor Column Available"])
 lep_data_uploaded = full_list["Location"].eq("LEP").any()
+load_progress.progress(0.85, text="Preparing student and booking summaries…")
 full_list = process_data(full_list, lep_data_uploaded)
+load_progress.progress(1.0, text="Data ready")
+load_progress.empty()
 LEP_DATA_UPLOADED = lep_data_uploaded
 
 genders = ["Male", "Female"]
@@ -638,6 +636,19 @@ def time_spent_summary(df, start_date, end_date, level, total_only=False):
 
 
 @st.cache_data(show_spinner=False)
+def moveup_student_counts(df, year, gender=None):
+    """Count unique moved-up students once per level and location for a year."""
+    moved = df[
+        df["Passed"].eq(True) &
+        df["End Date"].notna() &
+        df["End Date"].dt.year.eq(int(year))
+    ]
+    if gender is not None:
+        moved = moved[moved["Gender"].eq(gender)]
+    return moved.groupby(["Level", "Location"])["StudentID"].nunique()
+
+
+@st.cache_data(show_spinner=False)
 def yearly_summary(df, level, show_total_only, metric="Time Spent"):
     temp = df[
         (df["Passed"] == True) &
@@ -660,7 +671,7 @@ def yearly_summary(df, level, show_total_only, metric="Time Spent"):
                 grouped = year_df.groupby(["Location", "StudentID"], as_index=False)["Time Spent"].sum()
                 value = round(grouped["Time Spent"].sum() / 7 / len(grouped), 2) if len(grouped) else 0
             else:
-                value = year_df[["Location", "StudentID"]].drop_duplicates().shape[0]
+                value = int(moveup_student_counts(year_df, year).sum())
 
             results.append({
                 "Year": year,
@@ -676,7 +687,7 @@ def yearly_summary(df, level, show_total_only, metric="Time Spent"):
                     grouped = gender_df.groupby(["Location", "StudentID"], as_index=False)["Time Spent"].sum()
                     value = round(grouped["Time Spent"].sum() / 7 / len(grouped), 2) if len(grouped) else 0
                 else:
-                    value = gender_df[["Location", "StudentID"]].drop_duplicates().shape[0]
+                    value = int(moveup_student_counts(gender_df, year, gender).sum())
 
                 results.append({
                     "Year": year,
@@ -686,6 +697,43 @@ def yearly_summary(df, level, show_total_only, metric="Time Spent"):
                 })
 
     return pd.DataFrame(results)
+
+
+@st.cache_data(show_spinner=False)
+def year_level_location_summary(df, year, gender, as_percentage):
+    """Build a location-by-level table for annual move-ups or move-up rates."""
+    year_start = pd.Timestamp(year=int(year), month=1, day=1)
+    year_end = pd.Timestamp(year=int(year), month=12, day=31)
+    enrolled = df[
+        df["Start Date"].notna() &
+        (df["Start Date"] <= year_end) &
+        (df["End Date"].isna() | (df["End Date"] >= year_start))
+    ]
+    if gender != "Combined":
+        enrolled = enrolled[enrolled["Gender"].eq(gender)]
+
+    enrollment_counts = enrolled.groupby(["Level", "Location"])["StudentID"].nunique()
+    move_counts = moveup_student_counts(
+        df,
+        year,
+        None if gender == "Combined" else gender
+    )
+    level_order = list(all_levels)
+    location_cols = [location for location in available_locations if location != "Total"]
+    table = pd.DataFrame(0, index=level_order, columns=location_cols, dtype=float)
+
+    if as_percentage:
+        rates = move_counts.div(enrollment_counts.replace(0, np.nan)).fillna(0)
+        for (level, location), value in rates.items():
+            if level in table.index and location in table.columns:
+                table.loc[level, location] = value
+    else:
+        for (level, location), value in move_counts.items():
+            if level in table.index and location in table.columns:
+                table.loc[level, location] = value
+
+    table.index.name = "Level"
+    return table.reset_index()
 
 
 @st.cache_data(show_spinner=False)
@@ -861,7 +909,9 @@ def students_at_risk(df, min_weeks, level_filter="All", day_filter="All"):
     grouped = grouped[grouped["Weeks In Level"] >= min_weeks]
     grouped = grouped.sort_values("Weeks In Level", ascending=False)
 
-    return grouped[["StudentID", "Student", "Level", "Weeks In Level", "Locations", "Days"]]
+    return grouped[["StudentID", "Student", "Level", "Weeks In Level", "Locations", "Days"]].rename(
+        columns={"StudentID": "Student / Birthday / Guardian"}
+    )
 
 
 @st.cache_data(show_spinner=False)
@@ -1442,7 +1492,13 @@ def annual_moveup_timeseries(df, location=None):
     if pd.isna(latest_booking):
         return None
 
-    as_of = pd.Timestamp(latest_booking).normalize()
+    # Uploaded schedules may include future bookings. Keep the home chart's
+    # observed year anchored to today's date so future enrollments do not
+    # appear as historical lines or shift the forecast year forward.
+    as_of = min(
+        pd.Timestamp(latest_booking).normalize(),
+        pd.Timestamp(datetime.now()).normalize()
+    )
     year = int(as_of.year)
     year_start = pd.Timestamp(year=year, month=1, day=1)
     year_end = pd.Timestamp(year=year, month=12, day=31)
@@ -1487,6 +1543,7 @@ def annual_moveup_timeseries(df, location=None):
 
     actual_frames = []
     dated_years = pd.to_datetime(source_df["End Date"], errors="coerce").dropna().dt.year.tolist()
+    dated_years = [dated_year for dated_year in dated_years if dated_year <= year]
     available_years = sorted(set(dated_years) | {year})
     for chart_year in available_years:
         chart_start = pd.Timestamp(year=chart_year, month=1, day=1)
@@ -1611,10 +1668,15 @@ def annual_moveup_timeseries(df, location=None):
     }
 
 
-def annual_moveup_chart(series):
+def annual_moveup_chart(series, visible_years=None, show_forecast=True):
     if series is None or series["actual"].empty:
         return None
-    actual = alt.Chart(series["actual"]).mark_line(
+    actual_data = series["actual"]
+    if visible_years is not None:
+        actual_data = actual_data[actual_data["Year"].isin(visible_years)]
+    if actual_data.empty:
+        return None
+    actual = alt.Chart(actual_data).mark_line(
         strokeWidth=2.5, point=alt.OverlayMarkDef(size=35)
     ).encode(
         x=alt.X("Plot Date:T", title="Month", axis=alt.Axis(format="%b", tickCount=12)),
@@ -1626,7 +1688,7 @@ def annual_moveup_chart(series):
             alt.Tooltip("Cumulative Move-Ups:Q", title="Move-ups", format=",")
         ]
     )
-    if not series["has_forecast"]:
+    if not series["has_forecast"] or not show_forecast:
         return actual.properties(height=300)
 
     forecast_data = series["forecast"]
@@ -1668,7 +1730,7 @@ elif st.session_state.get("dashboard_page") == "Group Analysis":
 
 page = st.radio(
     "Dashboard page",
-    ["Home", "Current Swimmers", "Level Trends", "Multi-Level Trends", "Student Lookup", "Yearly Export", INSTRUCTOR_INSIGHTS_PAGE, SHIFT_EDITOR_PAGE],
+    ["Home", "Current Swimmers", "Level Trends", "Multi-Level Trends", "Student Lookup", "Year Summary", "Yearly Export", INSTRUCTOR_INSIGHTS_PAGE, SHIFT_EDITOR_PAGE],
     horizontal=True,
     key="dashboard_page",
     label_visibility="collapsed"
@@ -1757,9 +1819,25 @@ if page == "Home":
             trend_metrics[1].metric("Year-End Estimate", "Not enough data")
             trend_metrics[2].metric("Approximate Range", "—")
             st.caption(f"Recorded move-ups through {moveup_series['as_of']:%d %b %Y}.")
-        trend_chart = annual_moveup_chart(moveup_series)
+        trend_years = sorted(moveup_series["actual"]["Year"].unique(), reverse=True)
+        visible_years = st.multiselect(
+            "Years shown",
+            options=trend_years,
+            default=trend_years,
+            key="home_moveup_years",
+            help="Choose which observed calendar-year lines to display."
+        )
+        show_projection = st.checkbox(
+            "Show year-end projection",
+            value=True,
+            key="home_moveup_projection",
+            help="Toggle the projected line and its confidence interval."
+        )
+        trend_chart = annual_moveup_chart(moveup_series, visible_years, show_projection)
         if trend_chart is not None:
             st.altair_chart(trend_chart, width="stretch")
+        else:
+            st.info("Select at least one year to display the trend.")
 
     with st.expander("Instructor Highlights By Programme · BETA", expanded=False):
         if not instructor_column_available:
@@ -2200,6 +2278,50 @@ if page == "Student Lookup":
                 f"Showing {start_row + 1}–{min(end_row, len(risk_df))} of {len(risk_df)} students"
             )
             st.dataframe(display_df.round(1), width="stretch", hide_index=True)
+
+if page == "Year Summary":
+    summary_year = datetime.now().year
+    st.header(f"Year Summary · {summary_year}")
+    st.caption("Move-ups by level and location. Absolute values count each unique student once per location and level when they have a passed booking ending this year, matching Level Trends. The all-locations total in Level Trends adds these location counts. Enrolled counts include students with a booking that overlaps this calendar year.")
+
+    filter_cols = st.columns(2)
+    gender_choice = filter_cols[0].selectbox(
+        "Gender",
+        ["Combined", "Female", "Male"],
+        key="year_summary_gender"
+    )
+    value_choice = filter_cols[1].selectbox(
+        "Values",
+        ["Students moved up", "Percentage of enrolled students"],
+        key="year_summary_value"
+    )
+    summary_table = year_level_location_summary(
+        full_list,
+        summary_year,
+        gender_choice,
+        value_choice == "Percentage of enrolled students"
+    )
+    # This Streamlit installation accepts only pixel heights for dataframes.
+    # Size the element for all rows so page scrolling remains the only scroll.
+    summary_table_height = 40 + 35 * len(summary_table)
+    if summary_table.shape[1] <= 1:
+        st.info("No locations are available in the uploaded data.")
+    elif value_choice == "Percentage of enrolled students":
+        st.dataframe(
+            summary_table.style.format(
+                {column: "{:.1%}" for column in summary_table.columns if column != "Level"}
+            ),
+            width="stretch",
+            height=summary_table_height,
+            hide_index=True
+        )
+    else:
+        st.dataframe(
+            summary_table.astype({column: int for column in summary_table.columns if column != "Level"}),
+            width="stretch",
+            height=summary_table_height,
+            hide_index=True
+        )
 
 if page == "Yearly Export":
 
